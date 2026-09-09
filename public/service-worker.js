@@ -58,8 +58,18 @@ self.addEventListener("fetch", (e) => {
     url.pathname.endsWith(".css");
 
   if (esCodigo) {
+    // OJO: NO pasarle { cache: "no-cache" } a una request de navegación.
+    // fetch(req, init) construye internamente un Request nuevo, y un Request con
+    // mode "navigate" no se puede construir desde JS: tira TypeError SINCRÓNICO,
+    // antes de que exista la promesa, así que el .catch() de abajo no lo agarra.
+    // El handler explota, respondWith queda sin respuesta y el navegador se cae
+    // a la red. Con red no se nota; sin red aparece la pantalla "No tienes
+    // conexión" de Chrome y la app no abre. Para navegación, fetch pelado.
+    const pedido = e.request.mode === "navigate"
+      ? fetch(e.request)
+      : fetch(e.request, { cache: "no-cache" });
     e.respondWith(
-      fetch(e.request, { cache: "no-cache" })
+      pedido
         .then((res) => {
           if (res && res.status === 200) {
             const clone = res.clone();
