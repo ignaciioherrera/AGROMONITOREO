@@ -462,13 +462,20 @@ const loadEstructuraCache = () => {
 };
 
 const fetchEstructuraLotes = async () => {
+  // OJO: hay que mandar el TOKEN DE SESIÓN, no la anon key. Desde que se cerró
+  // la RLS (23/08/2026) las policies de SELECT exigen rol `authenticated`: con la
+  // anon key sola PostgREST devuelve 200 con [] — no un error. Como acá un array
+  // vacío tiraba una excepción que el llamador se tragaba en silencio, la lista de
+  // lotes quedaba congelada en el cache de localStorage y los lotes nuevos no
+  // aparecían nunca en el celular. Eso era exactamente el síntoma reportado.
+  const token = await refreshSessionIfNeeded();
   const res = await fetch(
     `${SUPABASE_URL}/rest/v1/estructura_lotes?select=empresa_nombre,campo_nombre,lote_nombre&campana=eq.${encodeURIComponent(ESTRUCTURA_CAMPANA)}&limit=2000`,
-    { headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` } }
+    { headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}` } }
   );
   if (!res.ok) throw new Error(await res.text());
   const rows = await res.json();
-  if (!Array.isArray(rows) || rows.length === 0) throw new Error("estructura_lotes vacía");
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error("estructura_lotes vacía (¿token sin permisos?)");
   const empresas = buildEmpresas(rows);
   try { localStorage.setItem(ESTRUCTURA_CACHE_KEY, JSON.stringify(empresas)); } catch { /* sin espacio */ }
   return empresas;
@@ -994,12 +1001,24 @@ function AppInner({ session, onLogout }) {
   const [step, setStep] = useState("form");
   // Lotes desde estructura_lotes (Supabase) — cache offline, fallback hardcodeado
   const [EMPRESAS, setEmpresas] = useState(() => loadEstructuraCache() || EMPRESAS_FALLBACK);
+  const [lotesDesactualizados, setLotesDesactualizados] = useState(false);
   useEffect(() => {
     let vivo = true;
-    const cargar = () => fetchEstructuraLotes().then(e => { if (vivo) setEmpresas(e); }).catch(() => {});
+    // El .catch mudo de antes escondió durante semanas que la lista de lotes había
+    // dejado de actualizarse. Ahora, si falla, se avisa en pantalla.
+    const cargar = () => fetchEstructuraLotes()
+      .then(e => { if (vivo) { setEmpresas(e); setLotesDesactualizados(false); } })
+      .catch(() => { if (vivo) setLotesDesactualizados(true); });
     cargar();
     window.addEventListener("online", cargar);
-    return () => { vivo = false; window.removeEventListener("online", cargar); };
+    // Al volver a la app (el monitoreador la deja abierta todo el día).
+    const alVolver = () => { if (document.visibilityState === "visible") cargar(); };
+    document.addEventListener("visibilitychange", alVolver);
+    return () => {
+      vivo = false;
+      window.removeEventListener("online", cargar);
+      document.removeEventListener("visibilitychange", alVolver);
+    };
   }, []);
   const [tab, setTab] = useState("monitoreo"); // "monitoreo" | "gastos"
   const [photos, setPhotos] = useState([]);
@@ -1410,6 +1429,11 @@ function AppInner({ session, onLogout }) {
                 </div>
               )}
             </div>
+            {lotesDesactualizados && (
+              <div style={{ background: "#fff3cd", border: "1px solid #e0c068", color: "#7a5c00", fontFamily: FONT, fontSize: 11, borderRadius: 8, padding: "6px 9px", marginTop: 6, lineHeight: 1.35 }}>
+                ⚠️ No se pudo actualizar la lista de lotes. Estás viendo la última guardada; puede faltar algún lote nuevo.
+              </div>
+            )}
             {pendingCount > 0 && (
               <div style={{ display: "flex", gap: 6 }}>
                 <button
