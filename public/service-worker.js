@@ -1,4 +1,4 @@
-const CACHE_NAME = "agro-monitor-v10";
+const CACHE_NAME = "agro-monitor-v11";
 
 // Archivos mínimos que SIEMPRE se pre-cachean para que la app cargue offline
 const CORE = ["/", "/index.html", "/manifest.json", "/icon-192.png", "/icon-512.png"];
@@ -44,6 +44,43 @@ self.addEventListener("fetch", (e) => {
   // Otros dominios externos (CDN de imágenes, etc.): dejar pasar
   if (url.origin !== self.location.origin) return;
 
+  // ── NETWORK FIRST para el HTML y el código ──────────────────────────────
+  // Antes TODO iba por cache-first: el index.html cacheado seguía apuntando a
+  // los bundles viejos, así que el celular quedaba clavado en una versión
+  // anterior aunque hubiera una nueva publicada. Ahora, con red, siempre se
+  // pide la última; sin red, se cae al cache y la app sigue andando offline.
+  const esCodigo =
+    e.request.mode === "navigate" ||
+    url.pathname === "/" ||
+    url.pathname === "/index.html" ||
+    url.pathname === "/asset-manifest.json" ||
+    url.pathname.endsWith(".js") ||
+    url.pathname.endsWith(".css");
+
+  if (esCodigo) {
+    e.respondWith(
+      fetch(e.request, { cache: "no-cache" })
+        .then((res) => {
+          if (res && res.status === 200) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(e.request, clone));
+          }
+          return res;
+        })
+        .catch(async () => {
+          const cached = await caches.match(e.request);
+          if (cached) return cached;
+          if (e.request.mode === "navigate") {
+            const fallback = await caches.match("/index.html");
+            if (fallback) return fallback;
+          }
+          return new Response("", { status: 503, statusText: "Offline" });
+        })
+    );
+    return;
+  }
+
+  // ── CACHE FIRST para el resto (imágenes, íconos, fuentes) ───────────────
   e.respondWith(
     caches.match(e.request).then(async (cached) => {
       // Cache hit → devolver inmediatamente y actualizar en background

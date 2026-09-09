@@ -1992,6 +1992,20 @@ function GastosScreen({ session }) {
     setSavingEdit(false);
   };
 
+  // Borrar un gasto
+  const borrarGasto = async (id) => {
+    if (!window.confirm("¿Borrar este gasto? No se puede deshacer.")) return;
+    try {
+      const tok = await refreshSessionIfNeeded();
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/monitor_gastos?id=eq.${id}`, {
+        method: "DELETE",
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${tok}` }
+      });
+      if (r.ok) { setGastos(prev => prev.filter(x => x.id !== id)); if (editG && editG.id === id) setEditG(null); }
+      else { setGastoMsg("✗ No se pudo borrar (" + r.status + ")"); setTimeout(()=>setGastoMsg(""),3000); }
+    } catch { setGastoMsg("✗ Error al borrar"); setTimeout(()=>setGastoMsg(""),3000); }
+  };
+
   useEffect(() => { fetchGastos(); fetchLastKm(); }, []);
 
   const guardarKm = async () => {
@@ -2316,8 +2330,12 @@ function GastosScreen({ session }) {
                 </div>
                 {g.aprobado
                   ? <div style={{ fontSize:10, color:C.accent }}>✓ aprobado</div>
-                  : <button onClick={()=>{ setEditFoto(null); setEditG({ id:g.id, fecha:g.fecha, tipo:g.tipo, monto:String(g.monto), moneda:g.moneda||"ars", descripcion:g.descripcion||"", comprobante_url:g.comprobante_url||null }); }}
-                      style={{ background:"none", border:"none", color:C.accent, fontSize:12, fontWeight:700, cursor:"pointer", padding:0 }}>✏️ Editar</button>}
+                  : <div style={{ display:"flex", gap:12, marginTop:2 }}>
+                      <button onClick={()=>{ setEditFoto(null); setEditG({ id:g.id, fecha:g.fecha, tipo:g.tipo, monto:String(g.monto), moneda:g.moneda||"ars", descripcion:g.descripcion||"", comprobante_url:g.comprobante_url||null }); }}
+                        style={{ background:"none", border:"none", color:C.accent, fontSize:12, fontWeight:700, cursor:"pointer", padding:0 }}>✏️ Editar</button>
+                      <button onClick={()=>borrarGasto(g.id)}
+                        style={{ background:"none", border:"none", color:C.danger, fontSize:12, fontWeight:700, cursor:"pointer", padding:0 }}>🗑 Borrar</button>
+                    </div>}
               </div>
             </div>
           )
