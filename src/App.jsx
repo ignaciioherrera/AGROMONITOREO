@@ -340,18 +340,78 @@ const idbDeleteFotos = async (tempId) => {
   } catch(e) { console.warn("idbDeleteFotos:", e); }
 };
 
+// ── FOTOS PENDIENTES DE SUBIR ─────────────────────────────────
+// Si el monitoreo se guardó pero las fotos no llegaron a subirse (señal
+// mala en el campo), quedan acá y se reintentan solas. Antes se perdían:
+// las fotos solo se guardaban cuando fallaba el INSERT, no cuando fallaba
+// la SUBIDA — el insert salía bien, el catch no corría, y las fotos se
+// descartaban dejando fotos_count sin fotos_urls.  (2026-09-25)
+const FOTOS_PEND_KEY = "agro_fotos_pendientes";
+const getFotosPend = () => {
+  try { return JSON.parse(localStorage.getItem(FOTOS_PEND_KEY) || "[]"); }
+  catch { return []; }
+};
+const saveFotosPend = (q) => localStorage.setItem(FOTOS_PEND_KEY, JSON.stringify(q));
+const addFotosPend = (monitoreoId, tempId) => {
+  const q = getFotosPend();
+  if (q.some(i => i.monitoreoId === monitoreoId)) return;
+  q.push({ monitoreoId, tempId, _queued_at: new Date().toISOString() });
+  saveFotosPend(q);
+};
+
+// Reintenta las fotos que quedaron pendientes. Subir es idempotente
+// (x-upsert), así que se reintenta el lote completo sin riesgo.
+const syncFotosPendientes = async (authTok) => {
+  const q = getFotosPend();
+  if (q.length === 0) return;
+  const listos = [];
+  for (const it of q) {
+    try {
+      const fotos = await idbGetFotos(it.tempId);
+      if (fotos.length === 0) { listos.push(it.monitoreoId); continue; }
+      const urls = await subirTodasLasFotos(fotos, it.monitoreoId);
+      if (urls.length === 0) continue;   // sigue sin señal: se reintenta más tarde
+      await fetch(`${SUPABASE_URL}/rest/v1/monitoreos?id=eq.${it.monitoreoId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": SUPABASE_KEY,
+          "Authorization": `Bearer ${authTok}`,
+          "Prefer": "return=minimal"
+        },
+        body: JSON.stringify({ fotos_urls: urls, fotos_count: urls.length })
+      });
+      if (urls.length === fotos.length) {
+        await idbDeleteFotos(it.tempId);
+        listos.push(it.monitoreoId);
+      }
+    } catch (e) { console.warn("syncFotosPendientes:", e); }
+  }
+  if (listos.length > 0) {
+    saveFotosPend(getFotosPend().filter(i => !listos.includes(i.monitoreoId)));
+  }
+};
+
 // ── SYNC QUEUE con soporte de fotos offline ───────────────────
 const syncQueue = async () => {
   const q = getQueue();
-  if (q.length === 0) return { sent: 0, error: null };
+  if (q.length === 0 && getFotosPend().length === 0) return { sent: 0, error: null };
   // Renovar el token si está por vencer antes de intentar sincronizar
   const authTok = await refreshSessionIfNeeded();
+  // Primero las fotos que quedaron colgadas de monitoreos ya guardados
+  await syncFotosPendientes(authTok);
+  if (q.length === 0) return { sent: 0, error: null };
   const pending = [...q];
   const sent = [];
   let lastError = null;
   for (const item of pending) {
     try {
-      const { _queued_at, _id, _tempId, _submitId, client_submit_id, ...payload } = item;
+      // client_submit_id NO se saca del payload: es lo que permite que un
+      // reintento no inserte el monitoreo de nuevo. Antes se descartaba acá
+      // y la columna quedaba vacía, así que el 409 de abajo nunca saltaba y
+      // cada reintento creaba una fila más.  (2026-09-25)
+      const { _queued_at, _id, _tempId, _submitId, client_submit_id, ...resto } = item;
+      const payload = { ...resto, client_submit_id: client_submit_id || _submitId || null };
       // Insertar y obtener ID para poder subir fotos
       const res = await fetch(`${SUPABASE_URL}/rest/v1/monitoreos`, {
         method: "POST",
@@ -395,7 +455,13 @@ const syncQueue = async () => {
               body: JSON.stringify({ fotos_urls: urls, fotos_count: urls.length })
             });
           }
-          await idbDeleteFotos(_tempId);
+          // Solo se borran si subieron TODAS. Si faltó alguna, quedan
+          // pendientes y se reintentan; antes se borraban igual y se perdían.
+          if (urls.length === fotosOffline.length) {
+            await idbDeleteFotos(_tempId);
+          } else {
+            addFotosPend(monitoreoId, _tempId);
+          }
         }
       }
       sent.push(_id);
@@ -1294,8 +1360,16 @@ function AppInner({ session, onLogout }) {
                 "Authorization": `Bearer ${authTok}`,
                 "Prefer": "return=minimal"
               },
-              body: JSON.stringify({ fotos_urls: urls })
+              body: JSON.stringify({ fotos_urls: urls, fotos_count: urls.length })
             });
+          }
+          // Si alguna no subió, las guardamos para reintentarlas después.
+          // El monitoreo ya quedó guardado, así que el catch de abajo no corre
+          // y sin esto las fotos se perdían para siempre.
+          if (urls.length < photos.length) {
+            const tempFotos = Date.now();
+            await idbSaveFotos(tempFotos, photos);
+            addFotosPend(monitoreoId, tempFotos);
           }
         }
 
