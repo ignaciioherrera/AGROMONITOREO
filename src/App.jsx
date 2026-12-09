@@ -2074,7 +2074,7 @@ function LluviasScreen({ session, empresas }) {
       setEmpresa(e0.empresa);
       setCampo(e0.campos[0]?.campo || "");
     }
-  }, [empresas]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [empresas]);
 
   useEffect(() => { if (empresa) localStorage.setItem("agro_lluvia_empresa", empresa); }, [empresa]);
   useEffect(() => { if (campo) localStorage.setItem("agro_lluvia_campo", campo); }, [campo]);
@@ -2106,8 +2106,8 @@ function LluviasScreen({ session, empresas }) {
     const onOnline = () => vaciarCola();
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { fetchLista(); }, [campo]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => { fetchLista(); }, [campo]);
 
   // Lo que ya está cargado para ese campo y esa fecha (para avisar que se pisa).
   const yaCargado = lista.find(x => x.fecha === fecha);
