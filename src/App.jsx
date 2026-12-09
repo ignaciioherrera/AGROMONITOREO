@@ -346,6 +346,47 @@ const idbDeleteFotos = async (tempId) => {
 // las fotos solo se guardaban cuando fallaba el INSERT, no cuando fallaba
 // la SUBIDA — el insert salía bien, el catch no corría, y las fotos se
 // descartaban dejando fotos_count sin fotos_urls.  (2026-09-25)
+// ── COLA OFFLINE DE LLUVIAS ───────────────────────────────────
+// El pluviómetro se lee a campo, donde muchas veces no hay señal. La carga
+// queda guardada en el teléfono y se manda sola cuando vuelve la conexión,
+// igual que los monitoreos.
+const LLUVIAS_QUEUE_KEY = "agro_lluvias_queue";
+const getLluviasQueue = () => {
+  try { return JSON.parse(localStorage.getItem(LLUVIAS_QUEUE_KEY) || "[]"); }
+  catch { return []; }
+};
+const saveLluviasQueue = (q) => { try { localStorage.setItem(LLUVIAS_QUEUE_KEY, JSON.stringify(q)); } catch {} };
+const addLluviaToQueue = (row) => {
+  // En la base hay un solo registro por campo y día. Acá se respeta lo mismo:
+  // si ya hay una carga en cola para ese campo y esa fecha, se reemplaza.
+  const q = getLluviasQueue().filter(x => !(x.campo === row.campo && x.fecha === row.fecha));
+  q.push({ ...row, _queued_at: new Date().toISOString() });
+  saveLluviasQueue(q);
+};
+const enviarLluvia = async (row, tok) => {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/lluvias_manuales?on_conflict=campo,fecha`, {
+    method: "POST",
+    headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${tok}`, "Content-Type": "application/json",
+               Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify([row]),
+  });
+  if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0,120)}`);
+};
+const flushLluviasQueue = async () => {
+  const q = getLluviasQueue();
+  if (!q.length) return 0;
+  let tok;
+  try { tok = await refreshSessionIfNeeded(); } catch { return 0; }
+  const quedan = []; let enviadas = 0;
+  for (const item of q) {
+    const { _queued_at, ...row } = item;
+    try { await enviarLluvia(row, tok); enviadas++; }
+    catch { quedan.push(item); }   // sigue sin señal: se reintenta después
+  }
+  saveLluviasQueue(quedan);
+  return enviadas;
+};
+
 const FOTOS_PEND_KEY = "agro_fotos_pendientes";
 const getFotosPend = () => {
   try { return JSON.parse(localStorage.getItem(FOTOS_PEND_KEY) || "[]"); }
@@ -1544,6 +1585,7 @@ function AppInner({ session, onLogout }) {
       </div>
 
       {tab === "gastos" ? <GastosScreen session={session} /> : null}
+      {tab === "lluvias" ? <LluviasScreen session={session} empresas={EMPRESAS} /> : null}
       <div style={{ padding: "16px 14px 160px", display: tab === "monitoreo" ? "block" : "none" }}>
 
         <SECTION title="IDENTIFICACIÓN" icon="📍" accent>
@@ -1981,7 +2023,7 @@ function AppInner({ session, onLogout }) {
           </div>
         )}
         <div style={{ display: "flex", borderTop: tab === "monitoreo" ? `1px solid ${C.border}` : "none" }}>
-          {[["monitoreo","📋","Monitoreo"],["gastos","💰","Gastos"]].map(([k,ic,lb]) => (
+          {[["monitoreo","📋","Monitoreo"],["lluvias","🌧","Lluvias"],["gastos","💰","Gastos"]].map(([k,ic,lb]) => (
             <button key={k} onClick={() => setTab(k)}
               style={{ flex:1, padding:"10px 0 14px", background:"none", border:"none", cursor:"pointer",
                 color: tab===k ? C.accent : C.textFaint,
@@ -2001,6 +2043,287 @@ function AppInner({ session, onLogout }) {
 // ─────────────────────────────────────────────────────────────────────────
 // PANTALLA DE GASTOS
 // ─────────────────────────────────────────────────────────────────────────
+// ── PLANILLA DE LLUVIAS ───────────────────────────────────────
+// El monitoreador carga los mm del pluviómetro por CAMPO y por día. Va a la
+// misma tabla que usa el admin en Monitoreo Climático (lluvias_manuales), que
+// tiene un único registro por campo y fecha: cargar dos veces el mismo día
+// corrige el valor, no lo duplica.
+function LluviasScreen({ session, empresas }) {
+  const hoy = hoyLocal();
+  const [empresa, setEmpresa] = useState(() => localStorage.getItem("agro_lluvia_empresa") || "");
+  const [campo, setCampo]     = useState(() => localStorage.getItem("agro_lluvia_campo") || "");
+  const [fecha, setFecha]     = useState(hoy);
+  const [mm, setMm]           = useState("");
+  const [obs, setObs]         = useState("");
+  const [msg, setMsg]         = useState("");
+  const [saving, setSaving]   = useState(false);
+
+  const [lista, setLista]     = useState([]);
+  const [cargando, setCargando] = useState(false);
+  const [pend, setPend]       = useState(() => getLluviasQueue());
+  const [edit, setEdit]       = useState(null);   // registro que se está corrigiendo
+
+  const camposDe = (emp) => (empresas.find(e => e.empresa === emp)?.campos || []).map(c => c.campo);
+  const campos = camposDe(empresa);
+
+  // Si la empresa guardada ya no existe (o nunca se eligió), tomar la primera.
+  useEffect(() => {
+    if (!empresas.length) return;
+    if (!empresas.some(e => e.empresa === empresa)) {
+      const e0 = empresas[0];
+      setEmpresa(e0.empresa);
+      setCampo(e0.campos[0]?.campo || "");
+    }
+  }, [empresas]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => { if (empresa) localStorage.setItem("agro_lluvia_empresa", empresa); }, [empresa]);
+  useEffect(() => { if (campo) localStorage.setItem("agro_lluvia_campo", campo); }, [campo]);
+
+  // Últimas cargas de ESE campo (45 días), para ver y corregir.
+  const fetchLista = async (c = campo) => {
+    if (!c) { setLista([]); return; }
+    setCargando(true);
+    try {
+      const tok = await refreshSessionIfNeeded();
+      const desde = new Date(Date.now() - 45 * 864e5).toISOString().slice(0, 10);
+      const r = await fetch(
+        `${SUPABASE_URL}/rest/v1/lluvias_manuales?select=id,empresa,campo,fecha,mm,observacion` +
+        `&campo=eq.${encodeURIComponent(c)}&fecha=gte.${desde}&order=fecha.desc&limit=60`,
+        { headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${tok}` } });
+      if (r.ok) setLista(await r.json());
+    } catch { /* sin señal: queda lo que haya */ }
+    setCargando(false);
+  };
+
+  // Al abrir la pantalla y cada vez que vuelve la conexión: mandar lo pendiente.
+  const vaciarCola = async () => {
+    const n = await flushLluviasQueue();
+    setPend(getLluviasQueue());
+    if (n > 0) { setMsg(`✓ Se enviaron ${n} carga${n > 1 ? "s" : ""} que estaban pendientes`); fetchLista(); setTimeout(() => setMsg(""), 3500); }
+  };
+  useEffect(() => {
+    vaciarCola();
+    const onOnline = () => vaciarCola();
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { fetchLista(); }, [campo]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Lo que ya está cargado para ese campo y esa fecha (para avisar que se pisa).
+  const yaCargado = lista.find(x => x.fecha === fecha);
+  const enCola    = pend.find(x => x.campo === campo && x.fecha === fecha);
+
+  const guardar = async () => {
+    if (!empresa || !campo) { setMsg("⚠ Elegí empresa y campo"); return; }
+    if (mm === "" || isNaN(parseFloat(mm))) { setMsg("⚠ Cargá los milímetros"); return; }
+    const valor = parseFloat(mm);
+    if (valor < 0) { setMsg("⚠ Los mm no pueden ser negativos"); return; }
+    // 200 mm en un día es una tormenta histórica. Casi siempre es un dedazo.
+    if (valor > 200 && !window.confirm(`${valor} mm en un día es muchísimo. ¿Está bien el número?`)) return;
+
+    const row = { empresa, campo, fecha, mm: valor, observacion: obs.trim() || null };
+    setSaving(true);
+    try {
+      const tok = await refreshSessionIfNeeded();
+      await enviarLluvia(row, tok);
+      setMsg(`✓ ${valor} mm guardados en ${campo}`);
+      setMm(""); setObs("");
+      fetchLista();
+    } catch (e) {
+      // Sin señal (o el servidor no contesta): queda en el teléfono.
+      addLluviaToQueue(row);
+      setPend(getLluviasQueue());
+      setMsg("📵 Sin conexión — guardado en el teléfono, se manda solo");
+      setMm(""); setObs("");
+    }
+    setSaving(false);
+    setTimeout(() => setMsg(""), 4000);
+  };
+
+  const guardarEdicion = async () => {
+    if (!edit) return;
+    const valor = parseFloat(edit.mm);
+    if (isNaN(valor) || valor < 0) { setMsg("⚠ Revisá los milímetros"); return; }
+    setSaving(true);
+    try {
+      const tok = await refreshSessionIfNeeded();
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/lluvias_manuales?id=eq.${edit.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", apikey: SUPABASE_KEY, Authorization: `Bearer ${tok}`, Prefer: "return=minimal" },
+        body: JSON.stringify({ mm: valor, observacion: (edit.observacion || "").trim() || null }),
+      });
+      if (r.ok) { setEdit(null); fetchLista(); setMsg("✓ Corregido"); }
+      else setMsg("✗ No se pudo corregir (" + r.status + ")");
+    } catch { setMsg("✗ Sin conexión para corregir"); }
+    setSaving(false);
+    setTimeout(() => setMsg(""), 3000);
+  };
+
+  const borrar = async (id) => {
+    if (!window.confirm("¿Borrar esta carga de lluvia?")) return;
+    try {
+      const tok = await refreshSessionIfNeeded();
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/lluvias_manuales?id=eq.${id}`, {
+        method: "DELETE", headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${tok}` } });
+      if (r.ok) { setLista(prev => prev.filter(x => x.id !== id)); if (edit?.id === id) setEdit(null); }
+      else setMsg("✗ No se pudo borrar (" + r.status + ")");
+    } catch { setMsg("✗ Sin conexión para borrar"); }
+    setTimeout(() => setMsg(""), 3000);
+  };
+
+  // Acumulados del campo, con lo que todavía está en cola incluido.
+  const mesActual = fecha.slice(0, 7);
+  const deCola = pend.filter(x => x.campo === campo);
+  const todas = [...lista, ...deCola.filter(c => !lista.some(l => l.fecha === c.fecha))];
+  const accMes = todas.filter(x => String(x.fecha).slice(0, 7) === mesActual)
+                      .reduce((s, x) => s + (parseFloat(x.mm) || 0), 0);
+  const acc45  = todas.reduce((s, x) => s + (parseFloat(x.mm) || 0), 0);
+
+  const fmtFecha = (f) => { const [a, m, d] = String(f).split("-"); return `${d}/${m}`; };
+
+  const inp  = { width:"100%", padding:"12px 14px", borderRadius:10, fontSize:15, border:`1.5px solid ${C.border}`, background:C.surface, color:C.text, fontFamily:SANS, outline:"none", WebkitAppearance:"none" };
+  const lbl  = { fontSize:11, fontWeight:700, color:C.textFaint, textTransform:"uppercase", letterSpacing:0.5, marginBottom:5, display:"block", fontFamily:SANS };
+  const card = { background:C.surface, borderRadius:16, padding:18, marginBottom:14, boxShadow:"0 1px 4px rgba(0,0,0,0.07)" };
+  const btn  = (dis) => ({ width:"100%", padding:"14px", border:"none", borderRadius:12, background: dis ? C.border : C.accent, color: dis ? C.textFaint : "#fff", fontFamily:FONT, fontSize:14, fontWeight:700, letterSpacing:1.5, cursor: dis ? "default" : "pointer" });
+
+  return (
+    <div style={{ padding:"14px 14px 180px", maxWidth:430, margin:"0 auto" }}>
+
+      {/* ── CARGA ── */}
+      <div style={card}>
+        <div style={{ fontSize:14, fontWeight:700, color:C.accent, fontFamily:FONT, letterSpacing:1, marginBottom:14 }}>🌧 LLUVIA DEL PLUVIÓMETRO</div>
+
+        <div style={{ marginBottom:10 }}>
+          <label style={lbl}>Empresa</label>
+          <select value={empresa} onChange={e => { setEmpresa(e.target.value); setCampo(camposDe(e.target.value)[0] || ""); }} style={inp}>
+            {empresas.map(e => <option key={e.empresa} value={e.empresa}>{e.empresa}</option>)}
+          </select>
+        </div>
+
+        <div style={{ marginBottom:10 }}>
+          <label style={lbl}>Campo</label>
+          <select value={campo} onChange={e => setCampo(e.target.value)} style={inp}>
+            {campos.map(c => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </div>
+
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:10 }}>
+          <div>
+            <label style={lbl}>Fecha</label>
+            <input type="date" value={fecha} max={hoy} onChange={e => setFecha(e.target.value)} style={inp} />
+          </div>
+          <div>
+            <label style={lbl}>Milímetros</label>
+            <input type="number" inputMode="decimal" step="0.5" value={mm} placeholder="0"
+              onChange={e => setMm(e.target.value)}
+              style={{ ...inp, fontSize:26, fontWeight:700, textAlign:"center" }} />
+          </div>
+        </div>
+
+        {/* Ese día ya tiene un valor cargado: se avisa que se va a pisar */}
+        {(yaCargado || enCola) && (
+          <div style={{ background:"#fff8e1", border:"1px solid #ffe082", borderRadius:10, padding:"10px 14px", marginBottom:10 }}>
+            <div style={{ fontSize:12.5, color:"#7a5c00", fontFamily:SANS, lineHeight:1.45 }}>
+              El {fmtFecha(fecha)} en <strong>{campo}</strong> ya tiene{" "}
+              <strong>{yaCargado ? yaCargado.mm : enCola.mm} mm</strong>{enCola ? " sin enviar" : ""}.
+              Si guardás, ese valor se reemplaza.
+            </div>
+          </div>
+        )}
+
+        <div style={{ marginBottom:14 }}>
+          <label style={lbl}>Observación (opcional)</label>
+          <input type="text" value={obs} onChange={e => setObs(e.target.value)}
+            placeholder="Ej: granizo, el pluvi se desbordó" style={inp} />
+        </div>
+
+        <button onClick={guardar} disabled={saving} style={btn(saving)}>
+          {saving ? "GUARDANDO…" : "GUARDAR LLUVIA"}
+        </button>
+
+        {msg && (
+          <div style={{ marginTop:12, textAlign:"center", fontSize:13, fontFamily:SANS, fontWeight:600,
+                        color: msg.startsWith("✓") ? C.accent : msg.startsWith("📵") ? "#7a5c00" : C.warn }}>
+            {msg}
+          </div>
+        )}
+
+        {pend.length > 0 && (
+          <div style={{ marginTop:12, textAlign:"center", fontSize:12, fontFamily:SANS, color:C.textFaint }}>
+            📵 {pend.length} carga{pend.length > 1 ? "s" : ""} esperando señal ·{" "}
+            <span onClick={vaciarCola} style={{ color:C.accent, fontWeight:700, cursor:"pointer", textDecoration:"underline" }}>reintentar</span>
+          </div>
+        )}
+      </div>
+
+      {/* ── ACUMULADOS ── */}
+      {campo && (
+        <div style={{ ...card, display:"flex", gap:10 }}>
+          {[["Mes", accMes], ["45 días", acc45]].map(([t, v]) => (
+            <div key={t} style={{ flex:1, textAlign:"center" }}>
+              <div style={{ fontSize:11, color:C.textFaint, fontFamily:SANS, textTransform:"uppercase", letterSpacing:0.5 }}>{t}</div>
+              <div style={{ fontSize:22, fontWeight:700, color:C.accent, fontFamily:FONT }}>{Math.round(v)} mm</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ── ÚLTIMAS CARGAS ── */}
+      <div style={card}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
+          <div style={{ fontSize:13, fontWeight:700, color:C.text, fontFamily:FONT, letterSpacing:1 }}>ÚLTIMAS CARGAS</div>
+          <span onClick={() => fetchLista()} style={{ fontSize:18, cursor:"pointer", color:C.textFaint }}>↻</span>
+        </div>
+
+        {cargando && <div style={{ fontSize:13, color:C.textFaint, fontFamily:SANS }}>Cargando…</div>}
+        {!cargando && !lista.length && !deCola.length && (
+          <div style={{ fontSize:13, color:C.textFaint, fontFamily:SANS }}>Todavía no hay lluvias cargadas en {campo || "este campo"}.</div>
+        )}
+
+        {deCola.map((x, i) => (
+          <div key={"q" + i} style={{ display:"flex", alignItems:"center", gap:10, padding:"10px 0", borderBottom:`1px solid ${C.border}` }}>
+            <div style={{ width:48, fontSize:13, fontFamily:FONT, color:C.textFaint }}>{fmtFecha(x.fecha)}</div>
+            <div style={{ flex:1, fontSize:16, fontWeight:700, color:C.textFaint, fontFamily:SANS }}>{x.mm} mm</div>
+            <span style={{ fontSize:10.5, fontFamily:SANS, color:"#7a5c00", background:"#fff8e1", border:"1px solid #ffe082", borderRadius:6, padding:"2px 7px" }}>sin enviar</span>
+          </div>
+        ))}
+
+        {lista.map((x, i) => (
+          edit && edit.id === x.id ? (
+            <div key={x.id} style={{ padding:"12px 0", borderBottom: i < lista.length - 1 ? `1px solid ${C.border}` : "none" }}>
+              <div style={{ fontSize:12, color:C.textFaint, fontFamily:SANS, marginBottom:8 }}>Corrigiendo el {fmtFecha(x.fecha)}</div>
+              <div style={{ display:"flex", gap:8, marginBottom:8 }}>
+                <input type="number" inputMode="decimal" step="0.5" value={edit.mm}
+                  onChange={e => setEdit(p => ({ ...p, mm: e.target.value }))}
+                  style={{ ...inp, width:110, fontSize:20, fontWeight:700, textAlign:"center" }} />
+                <input type="text" value={edit.observacion || ""} placeholder="Observación"
+                  onChange={e => setEdit(p => ({ ...p, observacion: e.target.value }))} style={inp} />
+              </div>
+              <div style={{ display:"flex", gap:8 }}>
+                <button onClick={guardarEdicion} disabled={saving}
+                  style={{ ...btn(saving), flex:1, padding:"10px", fontSize:12 }}>GUARDAR</button>
+                <button onClick={() => setEdit(null)}
+                  style={{ flex:1, padding:"10px", border:`1.5px solid ${C.border}`, borderRadius:12, background:"none", color:C.textFaint, fontFamily:FONT, fontSize:12, fontWeight:700, cursor:"pointer" }}>CANCELAR</button>
+                <button onClick={() => borrar(x.id)}
+                  style={{ padding:"10px 14px", border:"none", borderRadius:12, background:"#fdecea", color:"#c0392b", fontFamily:FONT, fontSize:12, fontWeight:700, cursor:"pointer" }}>🗑</button>
+              </div>
+            </div>
+          ) : (
+            <div key={x.id} onClick={() => setEdit({ ...x })}
+              style={{ display:"flex", alignItems:"center", gap:10, padding:"10px 0", cursor:"pointer",
+                       borderBottom: i < lista.length - 1 ? `1px solid ${C.border}` : "none" }}>
+              <div style={{ width:48, fontSize:13, fontFamily:FONT, color:C.textFaint }}>{fmtFecha(x.fecha)}</div>
+              <div style={{ width:76, fontSize:16, fontWeight:700, color:C.text, fontFamily:SANS }}>{x.mm} mm</div>
+              <div style={{ flex:1, fontSize:12, color:C.textFaint, fontFamily:SANS, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{x.observacion || ""}</div>
+              <span style={{ fontSize:14, color:C.textFaint }}>✏️</span>
+            </div>
+          )
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function GastosScreen({ session }) {
   // tok se obtiene fresco en cada operación con refreshSessionIfNeeded()
   const hoy = hoyLocal();
