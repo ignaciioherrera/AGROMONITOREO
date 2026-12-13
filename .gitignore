@@ -3,3 +3,6 @@ build/
 .env
 .env.local
 .DS_Store
+
+# Copias de los atajos viejos de subida
+*.bat.viejo
