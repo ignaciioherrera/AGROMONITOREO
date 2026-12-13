@@ -65,16 +65,26 @@ const correr = (archivo) => new Promise(resolve => {
   hijo.on("close", code => resolve({ archivo, code, salida, seg: ((Date.now() - t0) / 1000).toFixed(0) }));
 });
 
+// Todo lo que sale por pantalla queda también en pruebas/ultimo.log, para
+// poder mirar después qué falló sin estar delante de la ventana.
+const LOG = path.join(AQUI, "ultimo.log");
+const registro = [`corrida ${new Date().toLocaleString()}`, `node ${process.version}`, `base ${BASE_URL}`, ""];
+const anotar = (t) => { registro.push(t); };
+
 const resultados = [];
 for (const p of pruebas) {
   process.stdout.write(`  ${p.padEnd(30)} `);
   const r = await correr(p);
   resultados.push(r);
   console.log(r.code === 0 ? `OK   (${r.seg}s)` : `FALLA (${r.seg}s)`);
+  anotar(`${p}  ${r.code === 0 ? "OK" : "FALLA"}  (${r.seg}s)`);
+  anotar(r.salida.trimEnd());
+  anotar("");
   if (r.code !== 0) console.log(r.salida.split("\n").map(l => "       " + l).join("\n"));
 }
 
 servidor.close();
+try { fs.writeFileSync(LOG, registro.join("\n")); } catch {}
 
 const fallaron = resultados.filter(r => r.code !== 0);
 console.log("\n  ───────────────────────────────────────");
