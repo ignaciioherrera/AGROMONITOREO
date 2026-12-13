@@ -6,3 +6,8 @@ build/
 
 # Copias de los atajos viejos de subida
 *.bat.viejo
+
+# Playwright
+test-results/
+playwright-report/
+pruebas/ultimo.log

@@ -11,7 +11,11 @@
   "scripts": {
     "start": "react-scripts start",
     "build": "react-scripts build",
-    "test": "react-scripts test"
+    "test": "node pruebas/correr.mjs",
+    "test:cra": "react-scripts test"
+  },
+  "devDependencies": {
+    "playwright": "1.49.1"
   },
   "browserslist": {
     "production": [">0.2%", "not dead", "not op_mini all"],
