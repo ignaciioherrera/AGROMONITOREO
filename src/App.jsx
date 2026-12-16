@@ -636,6 +636,9 @@ const EMPRESAS_FALLBACK = [
   { empresa: "GOROSITO/PISTOLESI", campos: [
     { campo: "NENU", lotes: ["NENU"] },
   ]},
+  { empresa: "GOROSITO/PISTOLESI/HERRERA", campos: [
+    { campo: "PISTOLESI", lotes: ["PISTOLESI"] },
+  ]},
   { empresa: "GIANFRANCO BERTOLI", campos: [
     { campo: "TIERRAS DEL OESTE", lotes: ["LOTE 1","LOTE 2"] },
   ]},
